@@ -1,0 +1,16 @@
+{
+  "name": "com.snagcrest.sdk",
+  "version": "0.1.0",
+  "displayName": "SnagCrest",
+  "description": "In-game bug reports for PC games: show the steps, screenshots, logs and device info.",
+  "unity": "2021.3",
+  "license": "MIT",
+  "dependencies": {
+    "com.unity.modules.imageconversion": "1.0.0",
+    "com.unity.modules.imgui": "1.0.0",
+    "com.unity.modules.screencapture": "1.0.0",
+    "com.unity.modules.ui": "1.0.0",
+    "com.unity.modules.uielements": "1.0.0"
+  },
+  "samples": [{ "displayName": "Demo", "description": "A tiny clickable game wired to SnagCrest.", "path": "Samples~/Demo" }]
+}
