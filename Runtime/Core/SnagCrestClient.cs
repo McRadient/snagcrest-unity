@@ -31,6 +31,7 @@ namespace SnagCrestSdk.Core
     public sealed class SendResult
     {
         public bool Sent, Saved, WithoutScreenshots;
+        public bool Attested; // the server accepted a ticket from your server for this report
         public string ReportId, Code;
     }
 
@@ -47,16 +48,22 @@ namespace SnagCrestSdk.Core
     {
         public const int MaxSaved = 3;
         public static readonly Regex PublicKeyPattern = new Regex("^(?:sc|fc)_pub_[a-f0-9]{32,64}$");
+        // Only a ticket is ever forwarded, so a report key (sc_sec_...) returned by mistake stays here.
+        static readonly Regex TicketPattern = new Regex(@"^sct_[A-Za-z0-9_-]{1,200}\z");
+        static readonly Regex InstallIdPattern = new Regex(@"^in\.[0-9a-f]{32}\z");
 
         public Limits Limits { get; private set; } = new Limits();
         public int MinSessionAgeMs = 2300;  // the server holds reports from sessions under 2s old
         public int RetryBaseMs = 1000;
         public TimeSpan SavedMaxAge = TimeSpan.FromDays(7);
+        public Func<string, string, Task<string>> TicketProvider; // (installId, buildId) => ticket
+        public int TicketTimeoutMs = 5000;
+        public Action<string> Warn;
 
         readonly string api, key, dir, outbox;
         readonly HttpClient http;
-        string token, tokenBuild;
-        Stopwatch tokenAge;
+        sealed class Session { public string Token, Build; public Stopwatch Age; }
+        Session shared; // for reports without a ticket
         bool flushing;
 
         public SnagCrestClient(string apiBase, string publicKey, string dataDir, HttpMessageHandler handler = null)
@@ -158,13 +165,68 @@ namespace SnagCrestSdk.Core
             catch (Exception) { return null; }
         }
 
+        // ─── Tickets ───
+        // Your server ties a ticket to this install with "in." + iid, read from the install token.
+        static string InstallId(string installToken)
+        {
+            try
+            {
+                var part = installToken.Split('.')[1].Replace('-', '+').Replace('_', '/');
+                part = part.PadRight((part.Length + 3) / 4 * 4, '=');
+                var claims = (Dictionary<string, object>)Json.Read(Encoding.UTF8.GetString(Convert.FromBase64String(part)));
+                var id = "in." + ((string)claims["iid"]).Replace("-", "");
+                return InstallIdPattern.IsMatch(id) ? id : null;
+            }
+            catch (Exception) { return null; }
+        }
+
+        // Never stops a report: without a ticket it is sent, just not Attested.
+        async Task<string> FetchTicket(string buildId)
+        {
+            var provider = TicketProvider;
+            if (provider == null) return null;
+            try
+            {
+                var pending = provider(InstallId(await InstallToken()), buildId);
+                if (pending == null) return null;
+                if (await Task.WhenAny(pending, Task.Delay(TicketTimeoutMs)) != pending)
+                {
+                    _ = pending.ContinueWith(t => t.Exception, TaskContinuationOptions.OnlyOnFaulted); // observed
+                    Warn?.Invoke("No ticket in time. Sending the report without one.");
+                    return null;
+                }
+                var ticket = (await pending)?.Trim();
+                if (string.IsNullOrEmpty(ticket)) return null;
+                if (TicketPattern.IsMatch(ticket)) return ticket;
+                Warn?.Invoke(ticket.Contains("sc_sec_")
+                    ? "TicketProvider returned a report key. It was not sent. Keep that key on your server only, and replace it in your dashboard."
+                    : "TicketProvider did not return a ticket. Sending the report without one.");
+            }
+            // The type only: a message could quote a URL or token, and warnings end up in reports.
+            catch (Exception e) { Warn?.Invoke("TicketProvider failed (" + e.GetType().Name + "). Sending the report without a ticket."); }
+            return null;
+        }
+
         // ─── Session ───
         public async Task<Limits> OpenSession(string buildId)
         {
-            if (token != null && tokenBuild == buildId && tokenAge.Elapsed.TotalMinutes < 50) return Limits;
+            await SharedSession(buildId);
+            return Limits;
+        }
+
+        async Task<Session> SharedSession(string buildId)
+        {
+            var s = shared;
+            if (s != null && s.Build == buildId && s.Age.Elapsed.TotalMinutes < 50) return s;
+            return shared = await NewSession(buildId, null);
+        }
+
+        async Task<Session> NewSession(string buildId, string ticket)
+        {
             var install = await InstallToken();
             var body = new Dictionary<string, object> { { "key", key }, { "build_id", buildId }, { "device_id", DeviceId } };
             if (install != null) body["install_token"] = install;
+            if (ticket != null) body["ticket"] = ticket;
             var d = await Post("/session", body);
             if (install != null && d.TryGetValue("install_rejected", out var rejected) && rejected is bool b && b)
             {
@@ -173,9 +235,7 @@ namespace SnagCrestSdk.Core
                 if (install != null) body["install_token"] = install; else body.Remove("install_token");
                 d = await Post("/session", body);
             }
-            token = Get(d, "token");
-            tokenBuild = buildId;
-            tokenAge = Stopwatch.StartNew();
+            var session = new Session { Token = Get(d, "token"), Build = buildId, Age = Stopwatch.StartNew() };
             var l = d.TryGetValue("limits", out var lv) ? lv as Dictionary<string, object> : null;
             Limits = new Limits
             {
@@ -183,12 +243,12 @@ namespace SnagCrestSdk.Core
                 MaxFrameBytes = Num(l, "max_frame_bytes", 600 * 1024),
                 JpegQuality = Math.Max(35, Math.Min(90, Num(l, "jpeg_quality", 70))),
             };
-            return Limits;
+            return session;
         }
 
         // ─── Screenshots ───
         // Signed upload. The body matches what the web widget's FormData sends.
-        async Task Upload(Report r)
+        async Task Upload(Report r, string token)
         {
             var files = r.Images.Select(img => (object)new Dictionary<string, object>
                 { { "content_type", "image/jpeg" }, { "size", img.Length } }).ToList();
@@ -214,15 +274,16 @@ namespace SnagCrestSdk.Core
         }
 
         // ─── Report ───
-        async Task<SendResult> Deliver(Report r)
+        async Task<SendResult> Deliver(Report r, string ticket = null)
         {
             var authRetried = false;
+            Session own = null; // a ticket's session: for this report and its retries only
             for (var attempt = 0; ; )
             {
                 try
                 {
-                    await OpenSession(r.BuildId);
-                    var wait = MinSessionAgeMs - (int)tokenAge.ElapsedMilliseconds;
+                    var s = ticket == null ? await SharedSession(r.BuildId) : own ?? (own = await NewSession(r.BuildId, ticket));
+                    var wait = MinSessionAgeMs - (int)s.Age.ElapsedMilliseconds;
                     if (wait > 0) await Task.Delay(wait);
 
                     var frames = new List<object>();
@@ -231,10 +292,10 @@ namespace SnagCrestSdk.Core
                     {
                         try
                         {
-                            await Upload(r);
+                            await Upload(r, s.Token);
                             frames = r.Captions.Select(c => (object)new Dictionary<string, object> { { "caption", c } }).ToList();
                         }
-                        catch (ApiException e) when (!e.Retryable && e.Code != "INVALID_TOKEN" && e.Code != "ALREADY_SUBMITTED")
+                        catch (ApiException e) when (!e.Retryable && e.Code != "INVALID_TOKEN" && e.Code != "ALREADY_SUBMITTED" && e.Code != "PLAYER_BLOCKED")
                         { dropped = true; }
                         catch (ApiException e) when (e.Code == "ALREADY_SUBMITTED")
                         { return new SendResult { Sent = true }; }
@@ -248,10 +309,11 @@ namespace SnagCrestSdk.Core
                         ["build_id"] = r.BuildId,
                         ["frames"] = frames,
                     };
-                    var d = await Post("/report", body, token);
-                    return new SendResult { Sent = true, ReportId = Get(d, "report_id"), WithoutScreenshots = dropped };
+                    var d = await Post("/report", body, s.Token);
+                    var attested = d.TryGetValue("attested", out var a) && a is bool yes && yes;
+                    return new SendResult { Sent = true, ReportId = Get(d, "report_id"), WithoutScreenshots = dropped, Attested = attested };
                 }
-                catch (ApiException e) when (e.Code == "INVALID_TOKEN" && !authRetried) { authRetried = true; token = null; }
+                catch (ApiException e) when (e.Code == "INVALID_TOKEN" && !authRetried) { authRetried = true; own = null; shared = null; }
                 catch (ApiException e) when (e.Code == "NETWORK" && attempt < 2)
                 { await Task.Delay(RetryBaseMs * (int)Math.Pow(3, attempt++)); }
             }
@@ -260,7 +322,8 @@ namespace SnagCrestSdk.Core
         // Call only after the player has pressed Send: this records their consent.
         public async Task<SendResult> Send(Report r)
         {
-            try { return await Deliver(r); }
+            var ticket = await FetchTicket(r.BuildId); // once per report, and never written to disk
+            try { return await Deliver(r, ticket); }
             catch (ApiException e)
             {
                 if (e.Retryable) { Save(r); return new SendResult { Saved = true, Code = e.Code }; }

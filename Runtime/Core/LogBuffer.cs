@@ -24,6 +24,7 @@ namespace SnagCrestSdk.Core
         public string Clean(string s, int max)
         {
             s = s ?? "";
+            if (s.Contains("sc_sec_")) s = System.Text.RegularExpressions.Regex.Replace(s, "sc_sec_[A-Za-z0-9]+", "sc_sec_[removed]");
             foreach (var h in hide)
                 for (var i = s.IndexOf(h, StringComparison.OrdinalIgnoreCase); i >= 0;
                      i = s.IndexOf(h, i + 1, StringComparison.OrdinalIgnoreCase))

@@ -155,7 +155,8 @@ namespace SnagCrestSdk
                 expected = Field("What did you expect? (optional)", expected);
                 showSent = GUILayout.Toggle(showSent, " Show everything that is sent");
                 if (showSent) DrawSent();
-                GUILayout.Label("Sent to this game's developers through SnagCrest: your answers, any screenshots above, the game's recent log and last error, device details, the build number and a random ID for this computer.", wrap);
+                GUILayout.Label("Sent to this game's developers through SnagCrest: your answers, any screenshots above, the game's recent log and last error, device details, the build number and a random ID for this computer."
+                    + (TicketProvider == null ? "" : " The developer's server may also attach your player name and ID."), wrap);
                 GUILayout.BeginHorizontal();
                 if (GUILayout.Button("Send report", GUILayout.Height(32))) Send();
                 if (GUILayout.Button("Cancel", GUILayout.Height(32))) Hide();

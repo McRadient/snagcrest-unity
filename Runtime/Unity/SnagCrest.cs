@@ -1,6 +1,7 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Threading.Tasks;
 using SnagCrestSdk.Core;
 using UnityEngine;
 
@@ -9,7 +10,7 @@ namespace SnagCrestSdk
     [DisallowMultipleComponent]
     public sealed partial class SnagCrest : MonoBehaviour
     {
-        public const string Version = "0.1.0";
+        public const string Version = "0.2.0";
 
         [Header("From your SnagCrest dashboard")]
         [Tooltip("The public ID (sc_pub_...). Never put a secret here.")]
@@ -27,6 +28,14 @@ namespace SnagCrestSdk
 
         public static SnagCrest Instance { get; private set; }
         public event Action Opened, Closed;
+        /// <summary>A report from the window reached SnagCrest: its ID, and whether it is Attested.</summary>
+        public event Action<string, bool> Sent;
+        /// <summary>
+        /// Optional, for Attested reports: (installId, buildId) => a ticket from YOUR server. Called on the
+        /// main thread once per report, when the player presses Send. After 5 seconds, or on any failure,
+        /// the report is sent without one. installId can be null. Never put a report key in the game.
+        /// </summary>
+        public Func<string, string, Task<string>> TicketProvider { get; set; }
         /// <summary>True while the report window is up. Ignore game input then.</summary>
         public bool IsWindowOpen => state != State.Hidden && state != State.Recording;
 
@@ -63,6 +72,7 @@ namespace SnagCrestSdk
         {
             try { client = new SnagCrestClient(apiBase, publicId.Trim(), Application.persistentDataPath); }
             catch (ArgumentException e) { Debug.LogError("[SnagCrest] " + e.Message); enabled = false; return; }
+            client.Warn = text => Debug.LogWarning("[SnagCrest] " + text);
             SendSavedReports();
         }
 
@@ -221,6 +231,7 @@ namespace SnagCrestSdk
         async void Send()
         {
             state = State.Sending;
+            SendResult result = null;
             try
             {
                 var limits = client.Limits;
@@ -249,10 +260,12 @@ namespace SnagCrestSdk
                     report.Captions.Add("Screenshot");
                 }
 
-                var result = await client.Send(report);
+                client.TicketProvider = TicketProvider;
+                result = await client.Send(report);
                 message = result.Sent ? (result.WithoutScreenshots ? "Sent, but the screenshots could not be uploaded." : "Report sent. Thank you!")
                     : result.Saved ? "Couldn't send now. The report is saved on this computer and will be sent later."
-                    : result.Code == "DEVICE_LIMIT" ? "You've reached today's report limit."
+                    : result.Code == "DEVICE_LIMIT" || result.Code == "PLAYER_LIMIT" ? "You've reached today's report limit."
+                    : result.Code == "PLAYER_BLOCKED" ? "This player account can't send reports for this game."
                     : "The report could not be sent (" + result.Code + ").";
             }
             catch (Exception e)
@@ -261,6 +274,7 @@ namespace SnagCrestSdk
                 message = "The report could not be sent.";
             }
             state = State.Done;
+            if (result != null && result.Sent) Sent?.Invoke(result.ReportId, result.Attested);
         }
 
         void ClearSteps()
